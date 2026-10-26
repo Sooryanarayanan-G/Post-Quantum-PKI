@@ -14,7 +14,7 @@ class RootCA:
     def __init__(self):
         print("> Generating keys for Root CA")
         if (self.publicKeyPath.exists() and self.privateKeyPath.exists()):
-            print("> Key pair already exists for Root CA")
+            print("> Key pair already exists for Root CA\n")
             return
         
         with oqs.Signature("ML-DSA-44") as caRoot:
@@ -24,7 +24,7 @@ class RootCA:
         self.publicKeyPath.write_bytes(publicKey)
         self.privateKeyPath.write_bytes(privateKey)
 
-        print("> Root CA keys generated")
+        print("> Root CA keys generated\n")
 
     def SignPayload(self, payload):
         privateKey = self.privateKeyPath.read_bytes()
@@ -32,14 +32,31 @@ class RootCA:
             sign = caRoot.sign(payload)
         return sign
 
+    def IssueCertificate(self, intermediateCA):
+        payload = {
+            "subject": "Intermediate CA",
+            "issuer": "Root CA",
+            "algorithm": "ML-DSA-44",
+            "public-key": base64.b64encode(intermediateCA.publicKey).decode()
+        }
+        jsonPayload = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+
+        certificate = {
+            "payload": jsonPayload.decode(),
+            "sign": base64.b64encode(self.SignPayload(jsonPayload)).decode()
+        }
+
+        intermediateCA.certPath.write_text(json.dumps(certificate, indent=2))
+
 # Acts as an intermediate CA.
 class IntermediateCA:
     publicKeyPath = keyDirectory / "public/intermediate-ca-public.bin"
     privateKeyPath = keyDirectory / "private/intermediate-ca-private.bin"
     certPath = certDirectory / "intermediate-cert.txt"
     def __init__(self, rootCA):
+        print("> Generating keys for Intermediate CA")
         if (self.publicKeyPath.exists() and self.privateKeyPath.exists()):
-            print("> Key pair already exists for intermediate CA")
+            print("> Key pair already exists for Intermediate CA\n")
             return
         with oqs.Signature("ML-DSA-44") as caInter:
             publicKey = caInter.generate_keypair()
@@ -47,26 +64,66 @@ class IntermediateCA:
 
         self.publicKeyPath.write_bytes(publicKey)
         self.privateKeyPath.write_bytes(privateKey)
-        
-        payload = {
-            "subject": "Intermediate CA",
-            "issuer": "Root CA",
-            "algorithm": "ML-DSA-44",
-            "public-key": base64.b64encode(publicKey).decode()
-        }
-        jsonPayload = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
-
-        certificate = {
-            "payload": jsonPayload.decode(),
-            "sign": base64.b64encode(rootCA.SignPayload(jsonPayload)).decode()
-        }
-
-        self.certPath.write_text(json.dumps(certificate, indent=2))
 
         print("> Intermediate CA keys generated")
-        print("> Intermediate CA signed by Root CA")
+        print("> Intermediate CA signed by Root CA\n")
 
+    def IssueCertificate(self, serverA):
+        payload = {
+            "subject": "Server A",
+            "issuer": "Intermediate CA",
+            "signing-algorithm": "ML-DSA-44",
+            "signing-public-key": base64.b64encode(serverA.signingPublicKeyPath.read_bytes()).decode(),
+            "kem-algorithm": "ML-KEM-768",
+            "kem-public-key": base64.b64encode(serverA.kemPublicKeyPath.read_bytes()).decode()
+        }
 
+        jsonPayload = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+
+        privateKey = self.privateKeyPath.read_bytes()
+
+        with oqs.Signature("ML-DSA-44", secret_key=privateKey) as signer:
+            signature = signer.sign(jsonPayload)
+
+        certificate = {"payload": jsonPayload.decode(), "sign": base64.b64encode(signature).decode()}
+
+        certPath = certDirectory / "server-a-cert.json"
+        certPath.write_text(json.dumps(certificate, indent=2))
+
+        print("> Server A certificate issued by Intermediate CA")
+
+class ServerA:
+    signingPublicKeyPath = keyDirectory / "public/server-a-signing-public.bin"
+    signingPrivateKeyPath = keyDirectory / "private/server-a-signing-private.bin"
+    kemPublicKeyPath = keyDirectory / "public/server-a-kem-public.bin"
+    kemPrivateKeyPath = keyDirectory / "private/server-a-kem-private.bin"
+
+    def __init__(self):
+        spk = self.signingPublicKeyPath.exists()
+        ssk = self.signingPrivateKeyPath.exists()
+        kpk = self.kemPublicKeyPath.exists()
+        ksk = self.kemPrivateKeyPath.exists()
+        print("> Generating keys for Server A")
+        if (spk and ssk and kpk and ksk):
+            print("> Keys pairs already exist for Server A\n")
+            return
+
+        print("> Generating ML-DSA-44 keys for Server A")
+        with oqs.Signature("ML-DSA-44") as signing:
+            signingPublicKey = signing.generate_keypair()
+            signingPrivateKey = signing.export_secret_key()
+
+        print("> Generating ML-KEM-768 keys for Server A")
+        with oqs.KeyEncapsulation("ML-KEM-768") as kem:
+            kemPublicKey = kem.generate_keypair()
+            kemPrivateKey = kem.export_secret_key()
+
+        self.signingPublicKeyPath.write_bytes(signingPublicKey)
+        self.signingPrivateKeyPath.write_bytes(signingPrivateKey)
+        self.kemPublicKeyPath.write_bytes(kemPublicKey)
+        self.kemPrivateKeyPath.write_bytes(kemPrivateKey)
+        
+        print("> Server A key pairs generated\n")
 
 def VerifyCertificate(certPath, issuerPublicKeyPath):
     certificate = json.loads(certPath.read_text())
@@ -85,4 +142,7 @@ rootCA = RootCA()
 intermediateCA = IntermediateCA(rootCA)
 
 validity = VerifyCertificate(intermediateCA.certPath, rootCA.publicKeyPath)
-print("> Validity of Intermediate Cert:", validity)
+print("> Validity of Intermediate Cert:", validity,"\n")
+
+serverA = ServerA()
+intermediateCA.IssueCertificate(serverA)
