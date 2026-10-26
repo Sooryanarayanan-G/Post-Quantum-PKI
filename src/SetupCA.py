@@ -37,7 +37,7 @@ class RootCA:
             "subject": "Intermediate CA",
             "issuer": "Root CA",
             "algorithm": "ML-DSA-44",
-            "public-key": base64.b64encode(intermediateCA.publicKey).decode()
+            "public-key": base64.b64encode(intermediateCA.publicKeyPath.read_bytes()).decode()
         }
         jsonPayload = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
 
@@ -47,6 +47,7 @@ class RootCA:
         }
 
         intermediateCA.certPath.write_text(json.dumps(certificate, indent=2))
+        print("> Intermediate CA certificate issued by Root CA\n")
 
 # Acts as an intermediate CA.
 class IntermediateCA:
@@ -64,9 +65,14 @@ class IntermediateCA:
 
         self.publicKeyPath.write_bytes(publicKey)
         self.privateKeyPath.write_bytes(privateKey)
-
+        
         print("> Intermediate CA keys generated")
-        print("> Intermediate CA signed by Root CA\n")
+
+    def SignPayload(self, payload):
+        privateKey = self.privateKeyPath.read_bytes()
+
+        with oqs.Signature("ML-DSA-44", secret_key=privateKey) as signer:
+            return signer.sign(payload)
 
     def IssueCertificate(self, serverA):
         payload = {
@@ -80,15 +86,9 @@ class IntermediateCA:
 
         jsonPayload = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
 
-        privateKey = self.privateKeyPath.read_bytes()
-
-        with oqs.Signature("ML-DSA-44", secret_key=privateKey) as signer:
-            signature = signer.sign(jsonPayload)
-
+        signature = self.SignPayload(jsonPayload)
         certificate = {"payload": jsonPayload.decode(), "sign": base64.b64encode(signature).decode()}
-
-        certPath = certDirectory / "server-a-cert.json"
-        certPath.write_text(json.dumps(certificate, indent=2))
+        serverA.certPath.write_text(json.dumps(certificate, indent=2))
 
         print("> Server A certificate issued by Intermediate CA")
 
@@ -98,7 +98,9 @@ class ServerA:
     kemPublicKeyPath = keyDirectory / "public/server-a-kem-public.bin"
     kemPrivateKeyPath = keyDirectory / "private/server-a-kem-private.bin"
 
-    def __init__(self):
+    certPath = certDirectory / "server-a-cert.json"
+
+    def __init__(self, intermediateCA):
         spk = self.signingPublicKeyPath.exists()
         ssk = self.signingPrivateKeyPath.exists()
         kpk = self.kemPublicKeyPath.exists()
@@ -122,7 +124,7 @@ class ServerA:
         self.signingPrivateKeyPath.write_bytes(signingPrivateKey)
         self.kemPublicKeyPath.write_bytes(kemPublicKey)
         self.kemPrivateKeyPath.write_bytes(kemPrivateKey)
-        
+        intermediateCA.IssueCertificate(self)
         print("> Server A key pairs generated\n")
 
 def VerifyCertificate(certPath, issuerPublicKeyPath):
@@ -140,9 +142,13 @@ def VerifyCertificate(certPath, issuerPublicKeyPath):
 # Call all functions for setup
 rootCA = RootCA()
 intermediateCA = IntermediateCA(rootCA)
+rootCA.IssueCertificate(intermediateCA)
 
 validity = VerifyCertificate(intermediateCA.certPath, rootCA.publicKeyPath)
 print("> Validity of Intermediate Cert:", validity,"\n")
 
-serverA = ServerA()
+serverA = ServerA(intermediateCA)
 intermediateCA.IssueCertificate(serverA)
+
+validity = VerifyCertificate(serverA.certPath, intermediateCA.publicKeyPath)
+print("> Validity of Server A Cert:", validity,"\n")
