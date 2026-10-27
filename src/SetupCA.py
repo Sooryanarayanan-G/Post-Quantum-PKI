@@ -2,29 +2,60 @@ import oqs
 import pathlib
 import json
 import base64
+import shutil
+import subprocess
+
+# OPENSSL = "/usr/local/openssl/bin/openssl"
+
+OPENSSL = shutil.which("openssl") or "openssl"
+DAYS = 1000     # Days set to 1000 so that the demo will still work after the semester
+
+CA_EXTENSIONS = "[v3]\nbasicConstraints = critical,CA:TRUE\nkeyUsage = critical,keyCertSign,cRLSign\nsubjectKeyIdentifier = hash\nauthorityKeyIdentifier = keyid:always,issuer"
 
 keyDirectory = pathlib.Path("../keys/")
 certDirectory = pathlib.Path("../certs/")
 
+# Function to create a new process to run openssl commands
+def RunOpenSSL(*args):
+    subprocess.run([OPENSSL, *map(str, args)], check=True)
+
+# Common functions
+def GenerateKeys(privateKeyPath, publicKeyPath, algorithm):
+    RunOpenSSL("genkey", "-algorithm", algorithm, "-out", privateKeyPath)
+    RunOpenSSL("pkey", "-algorithm", algorithm, "-out", publicKeyPath)
+
+def GenerateCSR(privateKeyPath, csrPath, commonName):
+    RunOpenSSL("req", "-new", "-key", privateKeyPath, "-out", csrPath, "-subj", f"/CN={commonName}")
+
+def IssueX509Certificate(csrPath, issuerCertPath, issuerPrivateKeyPath, certPath, extensions):
+    extPath = certDirectory / "extensions.cnf"
+    extPath.write_text(extensions)
+
+    RunOpenSSL("x509", "-req", "-in", csrPath, "-CA", issuerCertPath, "-CAkey", issuerPrivateKeyPath, "-CAcreateserial",
+        "-out", certPath, "-days", DAYS, "-extfile", extPath, "-extensions", "v3")
 
 # Acts as the root ca.
 class RootCA:
-    publicKeyPath = keyDirectory / "public/root-ca-public.bin"
-    privateKeyPath = keyDirectory / "private/root-ca-private.bin"
+    publicKeyPath = keyDirectory / "public/root-ca-public.pem"
+    privateKeyPath = keyDirectory / "private/root-ca-private.pem"
+    certPath = certDirectory / "root-ca-cert.pem"
     def __init__(self):
         print("> Generating keys for Root CA")
         if (self.publicKeyPath.exists() and self.privateKeyPath.exists()):
             print("> Key pair already exists for Root CA\n")
             return
-        
-        with oqs.Signature("ML-DSA-44") as caRoot:
-            publicKey = caRoot.generate_keypair()
-            privateKey = caRoot.export_secret_key()
-
-        self.publicKeyPath.write_bytes(publicKey)
-        self.privateKeyPath.write_bytes(privateKey)
-
+        # Rewrite keys if even one is missing
+        GenerateKeys(self.privateKeyPath, self.privateKeyPath, "ML-DSA-44")
         print("> Root CA keys generated\n")
+        if (self.certPath.exists()):
+            print("> Root CA cert already exists")
+            return
+
+        configPath = certDirectory / "root.cnf"
+        configPath.write_text("[req]\nprompt = no\ndistinguished_name = dn\nx509_extensions = v3\n[dn]\nCN = Root CA\n" + CA_EXTENSIONS)
+
+        RunOpenSSL("req", "-new", "-x509", "-key", self.privateKeyPath,"-out", self.certPath, "-days", DAYS, "-config", configPath, "-extensions", "v3")
+        print("> Root CA certificate generated\n")
 
     def SignPayload(self, payload):
         privateKey = self.privateKeyPath.read_bytes()
@@ -127,6 +158,7 @@ class ServerA:
         intermediateCA.IssueCertificate(self)
         print("> Server A key pairs generated\n")
 
+# Extra functions
 def VerifyCertificate(certPath, issuerPublicKeyPath):
     certificate = json.loads(certPath.read_text())
     payloadJson = json.loads(certificate["payload"])
