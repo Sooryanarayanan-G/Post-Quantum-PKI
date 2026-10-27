@@ -10,7 +10,7 @@ import subprocess
 OPENSSL = shutil.which("openssl") or "openssl"
 DAYS = 1000     # Days set to 1000 so that the demo will still work after the semester
 
-CA_EXTENSIONS = "[v3]\nbasicConstraints = critical,CA:TRUE\nkeyUsage = critical,keyCertSign,cRLSign\nsubjectKeyIdentifier = hash\nauthorityKeyIdentifier = keyid:always,issuer"
+CA_EXTENSIONS = "[v3]\nbasicConstraints = critical,CA:TRUE\nkeyUsage = critical,keyCertSign,cRLSign\nsubjectKeyIdentifier = hash\nauthorityKeyIdentifier = keyid:always,issuer\n"
 
 keyDirectory = pathlib.Path("../keys/")
 certDirectory = pathlib.Path("../certs/")
@@ -29,8 +29,8 @@ def GenerateKeys(privateKeyPath, publicKeyPath, algorithm):
     print("> Keys generated\n")
 
 
-def GenerateCSR(privateKeyPath, csrPath, commonName):
-    RunOpenSSL("req", "-new", "-key", privateKeyPath, "-out", csrPath, "-subj", f"/CN={commonName}")
+def GenerateCSR(privateKeyPath, csrPath, commonName, configPath):
+    RunOpenSSL("req", "-new", "-key", privateKeyPath, "-out", csrPath, "-subj", f"/CN={commonName}", "-config", configPath)
 
 def IssueX509Certificate(csrPath, issuerCertPath, issuerPrivateKeyPath, certPath, extensions):
     extPath = certDirectory / "extensions.cnf"
@@ -52,8 +52,12 @@ class RootCA:
             return
 
         configPath = certDirectory / "root.cnf"
-        configPath.write_text("[req]\nprompt = no\ndistinguished_name = dn\nx509_extensions = v3\n[dn]\nCN = Root CA\n" + CA_EXTENSIONS)
-
+        configPath.write_text(
+            "[req]\nprompt = no\ndistinguished_name = dn\n"
+            "x509_extensions = v3\n\n"
+            "[dn]\nCN = Root CA\n\n"
+            + CA_EXTENSIONS + "\n"
+        )
         RunOpenSSL("req", "-new", "-x509", "-key", self.privateKeyPath,"-out", self.certPath, "-days", DAYS, "-config", configPath, "-extensions", "v3")
         print("> Root CA certificate generated\n")
 
@@ -64,30 +68,34 @@ class RootCA:
         return sign
 
     def IssueCertificate(self, intermediateCA):
-        GenerateCSR(intermediateCA.privateKeyPath, intermediateCA.csrPath, "Intermediate CA")
+        GenerateCSR(intermediateCA.privateKeyPath, intermediateCA.csrPath, "Intermediate CA", certDirectory / "intermediate.cnf")
         IssueX509Certificate(intermediateCA.csrPath, self.certPath, self.privateKeyPath, intermediateCA.certPath, CA_EXTENSIONS)
         
         print("> Intermediate CA certificate issued by Root CA\n")
 
 # Acts as an intermediate CA.
 class IntermediateCA:
-    publicKeyPath = keyDirectory / "public/intermediate-ca-public.bin"
-    privateKeyPath = keyDirectory / "private/intermediate-ca-private.bin"
-    certPath = certDirectory / "intermediate-cert.txt"
+    publicKeyPath = keyDirectory / "public/intermediate-ca-public.pem"
+    privateKeyPath = keyDirectory / "private/intermediate-ca-private.pem"
+    certPath = certDirectory / "intermediate-cert.pem"
+    csrPath = certDirectory / "intermediate-csr.csr"
     def __init__(self, rootCA):
         print("> Generating keys for Intermediate CA")
-        if (self.publicKeyPath.exists() and self.privateKeyPath.exists()):
-            print("> Key pair already exists for Intermediate CA\n")
+        GenerateKeys(self.privateKeyPath, self.publicKeyPath, "ML-DSA-44")
+
+        if (self.certPath.exists()):
+            print("> Intermediate CA certificate already exists\n")
             return
-        with oqs.Signature("ML-DSA-44") as caInter:
-            publicKey = caInter.generate_keypair()
-            privateKey = caInter.export_secret_key()
-
-        self.publicKeyPath.write_bytes(publicKey)
-        self.privateKeyPath.write_bytes(privateKey)
+        configPath = certDirectory / "intermediate.cnf"
+        configPath.write_text(
+            "[req]\nprompt = no\ndistinguished_name = dn\n"
+            "x509_extensions = v3\n\n"
+            "[dn]\nCN = Intermediate CA\n\n"
+            + CA_EXTENSIONS + "\n"
+        )
+        rootCA.IssueCertificate(self)
+        print("> Intermediate CA keys and certificate ready\n")
         
-        print("> Intermediate CA keys generated")
-
     def SignPayload(self, payload):
         privateKey = self.privateKeyPath.read_bytes()
 
@@ -164,7 +172,10 @@ def VerifyCertificate(certPath, issuerPublicKeyPath):
 print("===== ROOT CA =====")
 rootCA = RootCA()
 print("\n")
-# intermediateCA = IntermediateCA(rootCA)
+print("===== Intermediate CA =====")
+intermediateCA = IntermediateCA(rootCA)
+print("\n")
+
 # rootCA.IssueCertificate(intermediateCA)
 
 # validity = VerifyCertificate(intermediateCA.certPath, rootCA.publicKeyPath)
