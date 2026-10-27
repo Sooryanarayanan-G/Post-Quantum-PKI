@@ -11,6 +11,7 @@ OPENSSL = shutil.which("openssl") or "openssl"
 DAYS = 1000     # Days set to 1000 so that the demo will still work after the semester
 
 CA_EXTENSIONS = "[v3]\nbasicConstraints = critical,CA:TRUE\nkeyUsage = critical,keyCertSign,cRLSign\nsubjectKeyIdentifier = hash\nauthorityKeyIdentifier = keyid:always,issuer\n"
+LEAF_EXTENSIONS = "[v3]\nbasicConstraints = critical,CA:FALSE\nkeyUsage = critical,digitalSignature\nsubjectKeyIdentifier = hash\nauthorityKeyIdentifier = keyid,issuer\n"
 
 keyDirectory = pathlib.Path("../keys/")
 certDirectory = pathlib.Path("../certs/")
@@ -61,12 +62,6 @@ class RootCA:
         RunOpenSSL("req", "-new", "-x509", "-key", self.privateKeyPath,"-out", self.certPath, "-days", DAYS, "-config", configPath, "-extensions", "v3")
         print("> Root CA certificate generated\n")
 
-    def SignPayload(self, payload):
-        privateKey = self.privateKeyPath.read_bytes()
-        with oqs.Signature("ML-DSA-44", secret_key = privateKey) as caRoot:
-            sign = caRoot.sign(payload)
-        return sign
-
     def IssueCertificate(self, intermediateCA):
         GenerateCSR(intermediateCA.privateKeyPath, intermediateCA.csrPath, "Intermediate CA", certDirectory / "intermediate.cnf")
         IssueX509Certificate(intermediateCA.csrPath, self.certPath, self.privateKeyPath, intermediateCA.certPath, CA_EXTENSIONS)
@@ -95,30 +90,12 @@ class IntermediateCA:
         )
         rootCA.IssueCertificate(self)
         print("> Intermediate CA keys and certificate ready\n")
-        
-    def SignPayload(self, payload):
-        privateKey = self.privateKeyPath.read_bytes()
-
-        with oqs.Signature("ML-DSA-44", secret_key=privateKey) as signer:
-            return signer.sign(payload)
 
     def IssueCertificate(self, serverA):
-        payload = {
-            "subject": "Server A",
-            "issuer": "Intermediate CA",
-            "signing-algorithm": "ML-DSA-44",
-            "signing-public-key": base64.b64encode(serverA.signingPublicKeyPath.read_bytes()).decode(),
-            "kem-algorithm": "ML-KEM-768",
-            "kem-public-key": base64.b64encode(serverA.kemPublicKeyPath.read_bytes()).decode()
-        }
+        GenerateCSR(serverA.signingPrivateKeyPath, serverA.csrPath, "Server A", certDirectory / "servera.cnf")
+        IssueX509Certificate(serverA.csrPath, self.certPath, self.privateKeyPath, serverA.certPath, LEAF_EXTENSIONS)
 
-        jsonPayload = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
-
-        signature = self.SignPayload(jsonPayload)
-        certificate = {"payload": jsonPayload.decode(), "sign": base64.b64encode(signature).decode()}
-        serverA.certPath.write_text(json.dumps(certificate, indent=2))
-
-        print("> Server A certificate issued by Intermediate CA")
+        print("> Server A certificate issued by Intermediate CA\n")
 
 class ServerA:
     signingPublicKeyPath = keyDirectory / "public/server-a-signing-public.bin"
@@ -127,62 +104,52 @@ class ServerA:
     kemPrivateKeyPath = keyDirectory / "private/server-a-kem-private.bin"
 
     certPath = certDirectory / "server-a-cert.json"
-
+    csrPath = certDirectory / "server-a.csr"
+    kemSignaturePath = certDirectory / "server-a-kem-public.sig"
+    
     def __init__(self, intermediateCA):
-        spk = self.signingPublicKeyPath.exists()
-        ssk = self.signingPrivateKeyPath.exists()
-        kpk = self.kemPublicKeyPath.exists()
-        ksk = self.kemPrivateKeyPath.exists()
         print("> Generating keys for Server A")
-        if (spk and ssk and kpk and ksk):
-            print("> Keys pairs already exist for Server A\n")
-            return
-
-        print("> Generating ML-DSA-44 keys for Server A")
-        with oqs.Signature("ML-DSA-44") as signing:
-            signingPublicKey = signing.generate_keypair()
-            signingPrivateKey = signing.export_secret_key()
-
+        
+        GenerateKeys(self.signingPrivateKeyPath, self.signingPublicKeyPath, "ML-DSA-44")
         print("> Generating ML-KEM-768 keys for Server A")
-        with oqs.KeyEncapsulation("ML-KEM-768") as kem:
-            kemPublicKey = kem.generate_keypair()
-            kemPrivateKey = kem.export_secret_key()
 
-        self.signingPublicKeyPath.write_bytes(signingPublicKey)
-        self.signingPrivateKeyPath.write_bytes(signingPrivateKey)
-        self.kemPublicKeyPath.write_bytes(kemPublicKey)
-        self.kemPrivateKeyPath.write_bytes(kemPrivateKey)
-        intermediateCA.IssueCertificate(self)
-        print("> Server A key pairs generated\n")
+        if not self.kemPrivateKeyPath.exists():
+            RunOpenSSL("genpkey", "-algorithm", "ML-KEM-768", "-out", self.kemPrivateKeyPath)
+        RunOpenSSL("pkey", "-in", self.kemPrivateKeyPath, "-pubout", "-outform", "DER", "-out", self.kemPublicKeyPath)
+
+        configPath = certDirectory / "servera.cnf"
+        configPath.write_text(
+            "[req]\nprompt = no\ndistinguished_name = dn\n"
+            "x509_extensions = v3\n\n"
+            "[dn]\nCN = Server A\n\n"
+            + CA_EXTENSIONS + "\n"
+        )
+        
+        if not self.certPath.exists():
+            intermediateCA.IssueCertificate(self)
+
+        # Sign the exact DER-encoded ML-KEM public key bytes.
+        RunOpenSSL("pkeyutl", "-sign", "-inkey", self.signingPrivateKeyPath, "-rawin", "-in", self.kemPublicKeyPath, "-out", self.kemSignaturePath)
+        print("> Server A key pairs and certificate ready\n")
 
 # Extra functions
-def VerifyCertificate(certPath, issuerPublicKeyPath):
-    certificate = json.loads(certPath.read_text())
-    payloadJson = json.loads(certificate["payload"])
-    payload = json.dumps(payloadJson, sort_keys=True, separators=(",", ":")).encode()
+def VerifyCertificate(certPath, rootCertPath, intermediateCertPath=None):
+    args = ["verify", "-CAfile", rootCertPath]
+    if intermediateCertPath is not None:
+        args += ["-untrusted", intermediateCertPath]
 
-    signature = base64.b64decode(certificate["sign"])
-    issuerPublicKey = issuerPublicKeyPath.read_bytes()
-
-    with oqs.Signature("ML-DSA-44") as verifier:
-        return verifier.verify(payload, signature, issuerPublicKey)
+    args.append(certPath)
+    RunOpenSSL(*args)
 
 
 # Call all functions for setup
 print("===== ROOT CA =====")
 rootCA = RootCA()
-print("\n")
 print("===== Intermediate CA =====")
 intermediateCA = IntermediateCA(rootCA)
 print("\n")
+print("===== Server A =====")
+serverA = ServerA(intermediateCA)
+print("\n")
 
-# rootCA.IssueCertificate(intermediateCA)
-
-# validity = VerifyCertificate(intermediateCA.certPath, rootCA.publicKeyPath)
-# print("> Validity of Intermediate Cert:", validity,"\n")
-
-# serverA = ServerA(intermediateCA)
-# intermediateCA.IssueCertificate(serverA)
-
-# validity = VerifyCertificate(serverA.certPath, intermediateCA.publicKeyPath)
-# print("> Validity of Server A Cert:", validity,"\n")
+print("----- Verifying certificates -----")
