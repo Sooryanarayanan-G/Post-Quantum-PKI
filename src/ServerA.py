@@ -3,7 +3,10 @@ import oqs
 import json
 import base64
 import pathlib
+import shutil
+import subprocess
 
+OPENSSL = shutil.which("openssl") or "openssl"
 
 HOST = "0.0.0.0"
 PORT = 5000
@@ -15,33 +18,47 @@ AAD = b"CS6530-A4|client-B|server-A|v1"
 keyDirectory = pathlib.Path("../keys")
 certDirectory = pathlib.Path("../certs")
 
+# Certs as consts
+ROOT_CERT = certDirectory / "root-ca-cert.pem"
+INTERMEDIATE_CERT = certDirectory / "intermediate-cert.pem"
+SERVER_CERT = certDirectory / "server-a-cert.pem"
+
+# Necessary keys as consts
+SIGNING_PRIVATE_KEY = keyDirectory / "private/server-a-signing-private.pem"
+SIGNING_PUBLIC_KEY = keyDirectory / "public/server-a-signing-public.pem"
+KEM_PRIVATE_KEY = keyDirectory / "private/server-a-kem-private.pem"
+KEM_PUBLIC_KEY = keyDirectory / "public/server-a-kem-public.der"
+
+# Helper functions for redundant things
+def b64(data):
+    return base64.b64encode(data).decode("ascii")
+
+def RunOpenSSL(*args):
+    return subprocess.run([OPENSSL, *map(str, args)], check=True, capture_output=True)
+
 class ServerA:
     def __init__(self):
-        try:
-            self.signingPrivateKey = (keyDirectory / "private/server-a-signing-private.bin").read_bytes()
-            self.signingPublicKey = (keyDirectory / "public/server-a-signing-public.bin").read_bytes()
-            self.kemPrivateKey = (keyDirectory / "private/server-a-kem-private.bin").read_bytes()
-            self.kemPublicKey = (keyDirectory / "public/server-a-kem-public.bin").read_bytes()
-            self.serverCertificate = json.loads((certDirectory / "server-a-cert.json").read_text())
-            self.intermediateCACertificate = json.loads((certDirectory / "intermediate-cert.txt").read_text())
-        except Exception as e:
-            print("Server could not start, missing keys or certs:", e)
+        # Simplified check
+        requiredFileNames = [ROOT_CERT, INTERMEDIATE_CERT, SERVER_CERT, SIGNING_PRIVATE_KEY, KEM_PRIVATE_KEY, KEM_PUBLIC_KEY]
+        missingFiles = [str(p) for p in requiredFileNames if not p.is_file()]
+        if missingFiles:
+            raise FileNotFoundError("Missing certs or keys:\n" + "\n".join(missingFiles))
+
+    # Sign the exact DER-encoded KEM public-key bytes.
+    def SignKEMPublicKey(self):
+        kemPublicKeyDer = KEM_PUBLIC_KEY.read_bytes()
+        result = subprocess.run([OPENSSL, "pkeyutl", "-sign", "-inkey", str(SIGNING_PRIVATE_KEY), "-rawin"], input=kemPublicKeyDer, capture_output=True, check=True)
+        return result.stdout
 
     def SendMessageOne(self, conn, address):
         print(f"> Client Connect: {address}")
-        kemPublicKeyDer = pathlib.Path(keyDirectory / "public/server-a-kem-public.der").read_bytes()
-        signingPrivateKey = pathlib.Path(keyDirectory / "private/server-a-signing-private.pem").read_bytes()
-        
-        with oqs.Signature("ML-DSA-44", secret_key=signingPrivateKey) as signer:
-            kemSignature = signer.sign(kemPublicKeyDer)
-        
         message = {
             "server_cert_chain": [
-                base64.b64encode(pathlib.Path(certDirectory / "server-a-cert.pem").read_bytes()).decode("ascii"), 
-                base64.b64encode(pathlib.Path(certDirectory / "intermediate-cert.pem").read_bytes()).decode("ascii")
+                b64(SERVER_CERT.read_bytes()),
+                b64(INTERMEDIATE_CERT.read_bytes()),
             ],
-            "kem_public_key_der": base64.b64encode(kemPublicKeyDer).decode("ascii"),
-            "kem_signature": base64.b64encode(kemSignature).decode("ascii"),
+            "kem_public_key_der": b64(KEM_PUBLIC_KEY.read_bytes()),
+            "kem_signature": b64(self.SignKEMPublicKey()),
         }
         
         send_message(conn, json.dumps(message).encode("utf-8"))
