@@ -21,8 +21,13 @@ def RunOpenSSL(*args):
 
 # Common functions
 def GenerateKeys(privateKeyPath, publicKeyPath, algorithm):
-    RunOpenSSL("genkey", "-algorithm", algorithm, "-out", privateKeyPath)
-    RunOpenSSL("pkey", "-algorithm", algorithm, "-out", publicKeyPath)
+    if privateKeyPath.exists() and publicKeyPath.exists():
+        print("> Key pair already exists for Root CA\n")
+        return
+    RunOpenSSL("genpkey", "-algorithm", algorithm, "-out", privateKeyPath)
+    RunOpenSSL("pkey", "-in", privateKeyPath, "-pubout", "-out", publicKeyPath)
+    print("> Keys generated\n")
+
 
 def GenerateCSR(privateKeyPath, csrPath, commonName):
     RunOpenSSL("req", "-new", "-key", privateKeyPath, "-out", csrPath, "-subj", f"/CN={commonName}")
@@ -41,14 +46,9 @@ class RootCA:
     certPath = certDirectory / "root-ca-cert.pem"
     def __init__(self):
         print("> Generating keys for Root CA")
-        if (self.publicKeyPath.exists() and self.privateKeyPath.exists()):
-            print("> Key pair already exists for Root CA\n")
-            return
-        # Rewrite keys if even one is missing
-        GenerateKeys(self.privateKeyPath, self.privateKeyPath, "ML-DSA-44")
-        print("> Root CA keys generated\n")
+        GenerateKeys(self.privateKeyPath, self.publicKeyPath, "ML-DSA-44")
         if (self.certPath.exists()):
-            print("> Root CA cert already exists")
+            print("> Root CA cert already exists\n")
             return
 
         configPath = certDirectory / "root.cnf"
@@ -64,20 +64,9 @@ class RootCA:
         return sign
 
     def IssueCertificate(self, intermediateCA):
-        payload = {
-            "subject": "Intermediate CA",
-            "issuer": "Root CA",
-            "algorithm": "ML-DSA-44",
-            "public-key": base64.b64encode(intermediateCA.publicKeyPath.read_bytes()).decode()
-        }
-        jsonPayload = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
-
-        certificate = {
-            "payload": jsonPayload.decode(),
-            "sign": base64.b64encode(self.SignPayload(jsonPayload)).decode()
-        }
-
-        intermediateCA.certPath.write_text(json.dumps(certificate, indent=2))
+        GenerateCSR(intermediateCA.privateKeyPath, intermediateCA.csrPath, "Intermediate CA")
+        IssueX509Certificate(intermediateCA.csrPath, self.certPath, self.privateKeyPath, intermediateCA.certPath, CA_EXTENSIONS)
+        
         print("> Intermediate CA certificate issued by Root CA\n")
 
 # Acts as an intermediate CA.
@@ -172,15 +161,17 @@ def VerifyCertificate(certPath, issuerPublicKeyPath):
 
 
 # Call all functions for setup
+print("===== ROOT CA =====")
 rootCA = RootCA()
-intermediateCA = IntermediateCA(rootCA)
-rootCA.IssueCertificate(intermediateCA)
+print("\n")
+# intermediateCA = IntermediateCA(rootCA)
+# rootCA.IssueCertificate(intermediateCA)
 
-validity = VerifyCertificate(intermediateCA.certPath, rootCA.publicKeyPath)
-print("> Validity of Intermediate Cert:", validity,"\n")
+# validity = VerifyCertificate(intermediateCA.certPath, rootCA.publicKeyPath)
+# print("> Validity of Intermediate Cert:", validity,"\n")
 
-serverA = ServerA(intermediateCA)
-intermediateCA.IssueCertificate(serverA)
+# serverA = ServerA(intermediateCA)
+# intermediateCA.IssueCertificate(serverA)
 
-validity = VerifyCertificate(serverA.certPath, intermediateCA.publicKeyPath)
-print("> Validity of Server A Cert:", validity,"\n")
+# validity = VerifyCertificate(serverA.certPath, intermediateCA.publicKeyPath)
+# print("> Validity of Server A Cert:", validity,"\n")
