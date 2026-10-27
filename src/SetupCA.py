@@ -141,6 +141,9 @@ def VerifyCertificate(certPath, rootCertPath, intermediateCertPath=None):
     args.append(certPath)
     RunOpenSSL(*args)
 
+def VerifyKEMSignature(serverA):
+    RunOpenSSL("pkeyutl", "-verify", "-pubin", "-inkey", serverA.signingPublicKeyPath, "-rawin", "-in", serverA.kemPublicKeyPath, "-sigfile", serverA.kemSignaturePath)
+
 
 # Call all functions for setup
 print("===== ROOT CA =====")
@@ -152,4 +155,8 @@ print("===== Server A =====")
 serverA = ServerA(intermediateCA)
 print("\n")
 
-print("----- Verifying certificates -----")
+print("----- Verifying certificates and signatures-----")
+VerifyCertificate(rootCA.certPath, rootCA.certPath)
+VerifyCertificate(intermediateCA.certPath, rootCA.certPath)
+VerifyCertificate(serverA.certPath, rootCA.certPath, intermediateCA.certPath)
+VerifyKEMSignature(serverA)
